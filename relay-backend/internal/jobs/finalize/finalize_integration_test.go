@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"testing"
@@ -30,11 +32,18 @@ const (
 	testLease     = 30 * time.Second
 	testMaxResult = 64 << 10
 	handler       = "demo.echo"
+	retryBase     = time.Hour
+	retryMax      = 2 * time.Hour
 )
 
 var allQueues = []string{"default"}
 
 func insertPendingJob(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
+	t.Helper()
+	return insertPendingJobMax(t, pool, 3)
+}
+
+func insertPendingJobMax(t *testing.T, pool *pgxpool.Pool, maxAttempts int) uuid.UUID {
 	t.Helper()
 	ctx := context.Background()
 	if err := queuesrepo.Ensure(ctx, pool, "default"); err != nil {
@@ -49,7 +58,7 @@ func insertPendingJob(t *testing.T, pool *pgxpool.Pool) uuid.UUID {
 		Status:      domain.JobPending,
 		Priority:    50,
 		ScheduledAt: now.Add(-time.Hour),
-		MaxAttempts: 3,
+		MaxAttempts: maxAttempts,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -74,7 +83,9 @@ func claimJob(t *testing.T, pool *pgxpool.Pool) *claim.ClaimedJob {
 
 func newFinalizer(t *testing.T, pool *pgxpool.Pool) *finalize.Finalizer {
 	t.Helper()
-	f, err := finalize.New(pool, testMaxResult)
+	f, err := finalize.New(pool, testMaxResult, retryBase, retryMax, finalize.WithRand(func() *rand.Rand {
+		return rand.New(rand.NewPCG(7, 7))
+	}))
 	if err != nil {
 		t.Fatalf("New finalizer: %v", err)
 	}
@@ -168,7 +179,7 @@ func TestComplete_StoresResultAndClearsOwnership(t *testing.T) {
 
 func TestFail_StoresTruncatedErrorKindAndClearsOwnership(t *testing.T) {
 	pool := pgtest.NewPool(t)
-	id := insertPendingJob(t, pool)
+	id := insertPendingJobMax(t, pool, 1)
 	cj := claimJob(t, pool)
 
 	longErr := errors.New(strings.Repeat("e", 10000))
@@ -246,7 +257,7 @@ func TestComplete_OversizedResult_DropsResultWithNote(t *testing.T) {
 	pool := pgtest.NewPool(t)
 	id := insertPendingJob(t, pool)
 	cj := claimJob(t, pool)
-	f, err := finalize.New(pool, 16)
+	f, err := finalize.New(pool, 16, retryBase, retryMax)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -301,6 +312,232 @@ func TestComplete_InjectedAttemptFailure_RollsBackJobUpdate(t *testing.T) {
 	for _, typ := range eventTypes(t, pool, id) {
 		if typ == eventsrepo.TypeAttemptCompleted || typ == eventsrepo.TypeJobStatusChanged {
 			t.Fatalf("event %s written despite rollback", typ)
+		}
+	}
+}
+
+func claimErr(t *testing.T, pool *pgxpool.Pool) *claim.ClaimedJob {
+	t.Helper()
+	c, err := claim.NewClaimer(pool, testLease)
+	if err != nil {
+		t.Fatalf("NewClaimer: %v", err)
+	}
+	got, err := c.Claim(context.Background(), uuid.New(), allQueues, []string{handler})
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	return got
+}
+
+func scheduledAt(t *testing.T, pool *pgxpool.Pool, id uuid.UUID) (at, dbNow time.Time) {
+	t.Helper()
+	err := pool.QueryRow(context.Background(), `SELECT scheduled_at, now() FROM jobs WHERE id = $1`, id).Scan(&at, &dbNow)
+	if err != nil {
+		t.Fatalf("read scheduled_at: %v", err)
+	}
+	return at, dbNow
+}
+
+func TestFail_RetryableWithBudget_SchedulesRetry(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	cj := claimJob(t, pool)
+	ctx := context.Background()
+
+	if err := newFinalizer(t, pool).Fail(ctx, *cj, errors.New("boom"), finalize.KindHandlerError); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+
+	job, err := jobsrepo.GetByID(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if job.Status != domain.JobPending {
+		t.Fatalf("job status = %s, want pending", job.Status)
+	}
+	if job.LastError == nil || *job.LastError != "boom" {
+		t.Fatalf("last_error = %v, want boom", job.LastError)
+	}
+	if job.CompletedAt != nil {
+		t.Fatalf("completed_at = %v, want nil", job.CompletedAt)
+	}
+	if w, tok, lease := ownership(t, pool, id); w != nil || tok != nil || lease != nil {
+		t.Fatalf("ownership not cleared: worker=%v token=%v lease=%v", w, tok, lease)
+	}
+	at, now := scheduledAt(t, pool, id)
+	if !at.After(now) || at.After(now.Add(retryMax)) {
+		t.Fatalf("scheduled_at = %s, want in (%s, %s]", at, now, now.Add(retryMax))
+	}
+
+	attempt := attemptOf(t, pool, id)
+	if attempt.Status != domain.AttemptFailed || attempt.FinishedAt == nil {
+		t.Fatalf("attempt = status %s finished_at %v, want failed with timestamp", attempt.Status, attempt.FinishedAt)
+	}
+
+	want := []string{eventsrepo.TypeAttemptStarted, eventsrepo.TypeAttemptFailed,
+		eventsrepo.TypeRetryScheduled, eventsrepo.TypeJobStatusChanged}
+	if got := eventTypes(t, pool, id); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+func TestFail_RetryScheduledEvent_CarriesRetryAtAndDelay(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	cj := claimJob(t, pool)
+	ctx := context.Background()
+
+	if err := newFinalizer(t, pool).Fail(ctx, *cj, errors.New("boom"), finalize.KindPanic); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+
+	events, err := eventsrepo.ListByJob(ctx, pool, id, 0, 100)
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	var data struct {
+		AttemptNumber int       `json:"attempt_number"`
+		RetryAt       time.Time `json:"retry_at"`
+		DelayMS       int64     `json:"delay_ms"`
+	}
+	found := false
+	for _, e := range events {
+		if e.Type != eventsrepo.TypeRetryScheduled {
+			continue
+		}
+		found = true
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			t.Fatalf("decode retry.scheduled data %s: %v", e.Data, err)
+		}
+	}
+	if !found {
+		t.Fatal("no retry.scheduled event")
+	}
+	at, _ := scheduledAt(t, pool, id)
+	if !data.RetryAt.Equal(at) {
+		t.Fatalf("retry_at = %s, want job scheduled_at %s", data.RetryAt, at)
+	}
+	if data.DelayMS <= 0 || data.DelayMS > retryMax.Milliseconds() || data.AttemptNumber != 1 {
+		t.Fatalf("event data = %+v, want attempt 1 and delay in (0, %d]", data, retryMax.Milliseconds())
+	}
+}
+
+func TestFail_RetryNotClaimableBeforeScheduledAt(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	cj := claimJob(t, pool)
+
+	if err := newFinalizer(t, pool).Fail(context.Background(), *cj, errors.New("boom"), finalize.KindHandlerError); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+	if got := claimErr(t, pool); got != nil {
+		t.Fatalf("claimed retry before scheduled_at: %+v", got.Job.ID)
+	}
+
+	if _, err := pool.Exec(context.Background(), `UPDATE jobs SET scheduled_at = now() WHERE id = $1`, id); err != nil {
+		t.Fatalf("make due: %v", err)
+	}
+	if got := claimErr(t, pool); got == nil || got.Job.ID != id {
+		t.Fatalf("Claim after scheduled_at = %v, want the job", got)
+	}
+}
+
+func TestFail_BudgetSpent_FailsAfterMaxAttemptsAndKeepsEarlierAttempts(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	ctx := context.Background()
+	f := newFinalizer(t, pool)
+
+	for n := 1; n <= 3; n++ {
+		cj := claimJob(t, pool)
+		if cj.AttemptNumber != n {
+			t.Fatalf("attempt number = %d, want %d", cj.AttemptNumber, n)
+		}
+		if err := f.Fail(ctx, *cj, fmt.Errorf("boom %d", n), finalize.KindHandlerError); err != nil {
+			t.Fatalf("Fail %d: %v", n, err)
+		}
+		job, err := jobsrepo.GetByID(ctx, pool, id)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		want := domain.JobPending
+		if n == 3 {
+			want = domain.JobFailed
+		}
+		if job.Status != want {
+			t.Fatalf("after attempt %d job status = %s, want %s", n, job.Status, want)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE jobs SET scheduled_at = now() WHERE id = $1 AND status = 'pending'`, id); err != nil {
+			t.Fatalf("make due: %v", err)
+		}
+	}
+
+	attempts, err := attemptsrepo.ListByJob(ctx, pool, id, 0, 10)
+	if err != nil || len(attempts) != 3 {
+		t.Fatalf("ListByJob = (%d attempts, %v), want 3", len(attempts), err)
+	}
+	for i, a := range attempts {
+		wantErr := fmt.Sprintf("boom %d", i+1)
+		if a.Status != domain.AttemptFailed || a.Error == nil || *a.Error != wantErr {
+			t.Fatalf("attempt %d = status %s error %v, want failed with %q", i+1, a.Status, a.Error, wantErr)
+		}
+	}
+	if got := claimErr(t, pool); got != nil {
+		t.Fatalf("failed job was claimed again: %v", got.Job.ID)
+	}
+	var retries int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM job_events WHERE job_id = $1 AND type = 'retry.scheduled'`, id).Scan(&retries); err != nil {
+		t.Fatalf("count retry events: %v", err)
+	}
+	if retries != 2 {
+		t.Fatalf("retry.scheduled events = %d, want 2", retries)
+	}
+}
+
+func TestFail_NonRetryableKinds_FailJobEvenWithBudget(t *testing.T) {
+	for _, kind := range []finalize.ErrorKind{finalize.KindNonRetryable, finalize.KindMissingHandler} {
+		t.Run(string(kind), func(t *testing.T) {
+			pool := pgtest.NewPool(t)
+			id := insertPendingJobMax(t, pool, 5)
+			cj := claimJob(t, pool)
+
+			if err := newFinalizer(t, pool).Fail(context.Background(), *cj, errors.New("nope"), kind); err != nil {
+				t.Fatalf("Fail: %v", err)
+			}
+			job, err := jobsrepo.GetByID(context.Background(), pool, id)
+			if err != nil || job.Status != domain.JobFailed {
+				t.Fatalf("job = (%v, %v), want failed", job.Status, err)
+			}
+			for _, typ := range eventTypes(t, pool, id) {
+				if typ == eventsrepo.TypeRetryScheduled {
+					t.Fatal("retry.scheduled written for a non-retryable kind")
+				}
+			}
+		})
+	}
+}
+
+func TestFail_StaleClaimTokenOnRetryPath_ChangesNothing(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	stale := claimJob(t, pool)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET status = 'pending' WHERE id = $1`, id); err != nil {
+		t.Fatalf("reset job: %v", err)
+	}
+	claimJob(t, pool)
+
+	err := newFinalizer(t, pool).Fail(ctx, *stale, errors.New("boom"), finalize.KindHandlerError)
+	if !errors.Is(err, finalize.ErrOwnershipLost) {
+		t.Fatalf("Fail err = %v, want ErrOwnershipLost", err)
+	}
+	job, err := jobsrepo.GetByID(ctx, pool, id)
+	if err != nil || job.Status != domain.JobRunning {
+		t.Fatalf("job = (%v, %v), want running", job.Status, err)
+	}
+	for _, typ := range eventTypes(t, pool, id) {
+		if typ == eventsrepo.TypeRetryScheduled {
+			t.Fatal("retry.scheduled written for a stale claim")
 		}
 	}
 }

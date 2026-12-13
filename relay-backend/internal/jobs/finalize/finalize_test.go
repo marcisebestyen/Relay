@@ -5,7 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/marcisebestyen/relay/relay-backend/internal/jobs/claim"
 )
@@ -86,5 +89,46 @@ func TestBoundResult_EmptyResult_ReturnsNil(t *testing.T) {
 	got, note := boundResult(nil, 10)
 	if got != nil || note != "" {
 		t.Fatalf("boundResult(nil) = (%v, %q), want (nil, \"\")", got, note)
+	}
+}
+
+func TestDecideAfterFailure_KindAndBudget(t *testing.T) {
+	cases := []struct {
+		name     string
+		kind     ErrorKind
+		cycle    int
+		max      int
+		expected decision
+	}{
+		{"handler error with budget left", KindHandlerError, 1, 3, decisionRetry},
+		{"handler error on last attempt", KindHandlerError, 3, 3, decisionFail},
+		{"handler error over budget", KindHandlerError, 4, 3, decisionFail},
+		{"panic with budget left", KindPanic, 2, 3, decisionRetry},
+		{"panic on last attempt", KindPanic, 3, 3, decisionFail},
+		{"single attempt allowed", KindHandlerError, 1, 1, decisionFail},
+		{"non retryable with budget left", KindNonRetryable, 1, 3, decisionFail},
+		{"missing handler with budget left", KindMissingHandler, 1, 3, decisionFail},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := decideAfterFailure(tc.cycle, tc.max, tc.kind); got != tc.expected {
+				t.Fatalf("decideAfterFailure(%d, %d, %s) = %v, want %v", tc.cycle, tc.max, tc.kind, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestNew_InvalidRetryDelays_ReturnsError(t *testing.T) {
+	cases := map[string][2]time.Duration{
+		"zero base":      {0, time.Minute},
+		"zero max":       {time.Second, 0},
+		"max below base": {time.Minute, time.Second},
+	}
+	for name, d := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := New(&pgxpool.Pool{}, 1, d[0], d[1]); err == nil {
+				t.Fatal("New returned nil error, want error")
+			}
+		})
 	}
 }
