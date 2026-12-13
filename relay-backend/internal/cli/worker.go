@@ -82,7 +82,7 @@ func newRuntime(cfg config.Config, reg *relay.Registry, logger *slog.Logger, poo
 	if err != nil {
 		return nil, err
 	}
-	finalizer, err := finalize.New(pool, cfg.Limits.MaxResultBytes)
+	finalizer, err := finalize.New(pool, cfg.Limits.MaxResultBytes, cfg.Retry.BaseDelay, cfg.Retry.MaxDelay)
 	if err != nil {
 		return nil, err
 	}

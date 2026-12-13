@@ -69,7 +69,7 @@ func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h 
 	if err != nil {
 		t.Fatalf("claimer: %v", err)
 	}
-	fin, err := finalize.New(pool, 64<<10)
+	fin, err := finalize.New(pool, 64<<10, time.Second, time.Minute)
 	if err != nil {
 		t.Fatalf("finalizer: %v", err)
 	}

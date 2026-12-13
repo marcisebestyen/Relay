@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/marcisebestyen/relay/relay-backend/internal/domain"
 	"github.com/marcisebestyen/relay/relay-backend/internal/jobs/claim"
+	"github.com/marcisebestyen/relay/relay-backend/internal/jobs/retry"
 	"github.com/marcisebestyen/relay/relay-backend/internal/persistence/attemptsrepo"
 	"github.com/marcisebestyen/relay/relay-backend/internal/persistence/db"
 	"github.com/marcisebestyen/relay/relay-backend/internal/persistence/eventsrepo"
@@ -45,21 +48,65 @@ func (k ErrorKind) valid() bool {
 	return false
 }
 
+// decision is what happens to a job after a failed attempt.
+type decision int
+
+const (
+	decisionFail decision = iota
+	decisionRetry
+)
+
+func (k ErrorKind) retryable() bool {
+	return k == KindHandlerError || k == KindPanic
+}
+
+// decideAfterFailure says whether a failed attempt gets another try. cycleAttempts
+// counts the attempts used in this retry cycle, the failed one included.
+func decideAfterFailure(cycleAttempts, maxAttempts int, kind ErrorKind) decision {
+	if kind.retryable() && cycleAttempts < maxAttempts {
+		return decisionRetry
+	}
+	return decisionFail
+}
+
 // Finalizer writes the outcome of a claimed attempt.
 type Finalizer struct {
 	pool           *pgxpool.Pool
 	maxResultBytes int64
+	retryBase      time.Duration
+	retryMax       time.Duration
+	newRand        func() *rand.Rand
+}
+
+// Option changes how a Finalizer is built.
+type Option func(*Finalizer)
+
+// WithRand sets the source of retry jitter. Tests use it to get fixed delays.
+func WithRand(newRand func() *rand.Rand) Option {
+	return func(f *Finalizer) { f.newRand = newRand }
 }
 
 // New builds a Finalizer. Results larger than maxResultBytes are dropped.
-func New(pool *pgxpool.Pool, maxResultBytes int64) (*Finalizer, error) {
+// Retry delays grow from retryBase up to retryMax.
+func New(pool *pgxpool.Pool, maxResultBytes int64, retryBase, retryMax time.Duration, opts ...Option) (*Finalizer, error) {
 	if pool == nil {
 		return nil, errors.New("finalizer needs a database pool")
 	}
 	if maxResultBytes <= 0 {
 		return nil, errors.New("finalizer max result bytes must be > 0")
 	}
-	return &Finalizer{pool: pool, maxResultBytes: maxResultBytes}, nil
+	if retryBase <= 0 || retryMax < retryBase {
+		return nil, errors.New("finalizer retry delays need 0 < base <= max")
+	}
+	f := &Finalizer{
+		pool: pool, maxResultBytes: maxResultBytes, retryBase: retryBase, retryMax: retryMax,
+		// A fresh generator per call, because *rand.Rand is not safe across goroutines.
+		newRand: func() *rand.Rand { return rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())) },
+	}
+	for _, opt := range opts {
+		opt(f)
+	}
+	return f, nil
 }
 
 // outcome is one final state for the attempt and the job.
@@ -70,8 +117,15 @@ type outcome struct {
 	attemptErr    *string
 	errorKind     *string
 	result        []byte
-	eventType     string
-	eventData     map[string]any
+	// retry is set when the job goes back to pending instead of finishing.
+	retry     *retryPlan
+	eventType string
+	eventData map[string]any
+}
+
+// retryPlan is a scheduled retry: how long to wait before the next attempt.
+type retryPlan struct {
+	delay time.Duration
 }
 
 // Complete marks the attempt and job completed and stores result, or drops it
@@ -91,7 +145,9 @@ func (f *Finalizer) Complete(ctx context.Context, cj claim.ClaimedJob, result js
 	return f.finish(ctx, cj, o)
 }
 
-// Fail marks the attempt and job failed and stores the truncated error text.
+// Fail marks the attempt failed and stores the truncated error text. The job
+// goes back to pending with a delayed scheduled_at when the kind is retryable
+// and attempts remain. Otherwise the job fails.
 func (f *Finalizer) Fail(ctx context.Context, cj claim.ClaimedJob, err error, kind ErrorKind) error {
 	if err == nil {
 		return errors.New("fail needs an error; use Complete for success")
@@ -110,6 +166,10 @@ func (f *Finalizer) Fail(ctx context.Context, cj claim.ClaimedJob, err error, ki
 		eventType:     eventsrepo.TypeAttemptFailed,
 		eventData:     map[string]any{"attempt_number": cj.AttemptNumber, "error_kind": k},
 	}
+	if decideAfterFailure(cj.CycleAttemptCount, cj.Job.MaxAttempts, kind) == decisionRetry {
+		o.jobStatus = domain.JobPending
+		o.retry = &retryPlan{delay: retry.NextDelay(cj.CycleAttemptCount, f.retryBase, f.retryMax, f.newRand())}
+	}
 	return f.finish(ctx, cj, o)
 }
 
@@ -117,7 +177,7 @@ func (f *Finalizer) Fail(ctx context.Context, cj claim.ClaimedJob, err error, ki
 // transaction. A failed job update means the claim is stale, so nothing is written.
 func (f *Finalizer) finish(ctx context.Context, cj claim.ClaimedJob, o outcome) error {
 	return db.WithTx(ctx, f.pool, func(tx pgx.Tx) error {
-		owned, err := jobsrepo.FinishOwned(ctx, tx, cj.Job.ID, cj.ClaimToken, o.jobStatus, o.lastError)
+		retryAt, owned, err := updateJob(ctx, tx, cj, o)
 		if err != nil {
 			return err
 		}
@@ -131,11 +191,20 @@ func (f *Finalizer) finish(ctx context.Context, cj claim.ClaimedJob, o outcome) 
 		if !done {
 			return fmt.Errorf("attempt %s is not running", cj.AttemptID)
 		}
-		return appendEvents(ctx, tx, cj, o)
+		return appendEvents(ctx, tx, cj, o, retryAt)
 	})
 }
 
-func appendEvents(ctx context.Context, tx pgx.Tx, cj claim.ClaimedJob, o outcome) error {
+// updateJob writes the job side of the outcome. retryAt is set only for a retry.
+func updateJob(ctx context.Context, tx pgx.Tx, cj claim.ClaimedJob, o outcome) (retryAt time.Time, owned bool, err error) {
+	if o.retry != nil {
+		return jobsrepo.RescheduleOwned(ctx, tx, cj.Job.ID, cj.ClaimToken, o.retry.delay, o.lastError)
+	}
+	owned, err = jobsrepo.FinishOwned(ctx, tx, cj.Job.ID, cj.ClaimToken, o.jobStatus, o.lastError)
+	return time.Time{}, owned, err
+}
+
+func appendEvents(ctx context.Context, tx pgx.Tx, cj claim.ClaimedJob, o outcome, retryAt time.Time) error {
 	attemptID := cj.AttemptID
 	data, err := json.Marshal(o.eventData)
 	if err != nil {
@@ -145,6 +214,21 @@ func appendEvents(ctx context.Context, tx pgx.Tx, cj claim.ClaimedJob, o outcome
 		JobID: cj.Job.ID, AttemptID: &attemptID, Type: o.eventType, Data: data,
 	}); err != nil {
 		return err
+	}
+	if o.retry != nil {
+		retryData, err := json.Marshal(map[string]any{
+			"attempt_number": cj.AttemptNumber,
+			"retry_at":       retryAt,
+			"delay_ms":       o.retry.delay.Milliseconds(),
+		})
+		if err != nil {
+			return fmt.Errorf("marshal retry data: %w", err)
+		}
+		if err := eventsrepo.Append(ctx, tx, eventsrepo.Event{
+			JobID: cj.Job.ID, AttemptID: &attemptID, Type: eventsrepo.TypeRetryScheduled, Data: retryData,
+		}); err != nil {
+			return err
+		}
 	}
 	statusData, err := json.Marshal(map[string]string{
 		"from": string(domain.JobRunning), "to": string(o.jobStatus),

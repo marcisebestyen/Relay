@@ -209,6 +209,9 @@ func TestClaimSetsOwnershipAttemptAndEvent(t *testing.T) {
 	if got.Job.ID != id || got.Job.Status != domain.JobRunning {
 		t.Fatalf("claimed job = %s/%s, want %s/running", got.Job.ID, got.Job.Status, id)
 	}
+	if got.CycleAttemptCount != 1 {
+		t.Fatalf("CycleAttemptCount = %d, want 1", got.CycleAttemptCount)
+	}
 	if got.AttemptNumber != 1 || got.AttemptID == uuid.Nil || got.ClaimToken == uuid.Nil {
 		t.Fatalf("unexpected attempt fields: %+v", got)
 	}

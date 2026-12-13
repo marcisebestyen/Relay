@@ -26,6 +26,9 @@ type ClaimedJob struct {
 	// AttemptID and AttemptNumber identify the job_attempts row.
 	AttemptID     uuid.UUID
 	AttemptNumber int
+	// CycleAttemptCount is the attempts used in the current retry cycle, this one
+	// included. Retry decisions compare it with the job's MaxAttempts.
+	CycleAttemptCount int
 	// ClaimToken must be sent back on every owner write, so a stale worker
 	// cannot overwrite a job another worker has reclaimed.
 	ClaimToken     uuid.UUID
@@ -79,7 +82,7 @@ UPDATE jobs j SET
 	updated_at = now()
 FROM candidate c
 WHERE j.id = c.id
-RETURNING j.id, j.attempt_count, j.lease_expires_at, now()`
+RETURNING j.id, j.attempt_count, j.cycle_attempt_count, j.lease_expires_at, now()`
 
 // Claim takes one pending job from queues whose handler is in handlers. It
 // returns nil, nil when nothing is eligible. Handler execution and network
@@ -104,12 +107,13 @@ func (c *Claimer) claimOne(ctx context.Context, tx pgx.Tx, workerID uuid.UUID, q
 	var (
 		jobID         uuid.UUID
 		attemptNumber int
+		cycleAttempts int
 		leaseExpires  time.Time
 		now           time.Time
 	)
 	token := uuid.New()
 	err := tx.QueryRow(ctx, claimSQL, queues, handlers, workerID, token, c.lease.Seconds()).
-		Scan(&jobID, &attemptNumber, &leaseExpires, &now)
+		Scan(&jobID, &attemptNumber, &cycleAttempts, &leaseExpires, &now)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -150,13 +154,14 @@ func (c *Claimer) claimOne(ctx context.Context, tx pgx.Tx, workerID uuid.UUID, q
 	}
 
 	return &ClaimedJob{
-		Job:              job,
-		AttemptID:        attemptID,
-		AttemptNumber:    attemptNumber,
-		ClaimToken:       token,
-		LeaseExpiresAt:   leaseExpires.UTC(),
-		AttemptStartedAt: now.UTC(),
-		Deadline:         deadlineFor(now.UTC(), job.TimeoutSeconds),
+		Job:               job,
+		AttemptID:         attemptID,
+		AttemptNumber:     attemptNumber,
+		CycleAttemptCount: cycleAttempts,
+		ClaimToken:        token,
+		LeaseExpiresAt:    leaseExpires.UTC(),
+		AttemptStartedAt:  now.UTC(),
+		Deadline:          deadlineFor(now.UTC(), job.TimeoutSeconds),
 	}, nil
 }
 
