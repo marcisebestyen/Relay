@@ -26,13 +26,14 @@ import (
 // ErrorKind says why an attempt failed. It is stored in job_attempts.error_kind.
 type ErrorKind string
 
-// Error kinds. Later tickets add cancelled and lost.
+// Error kinds. A later ticket adds cancelled.
 const (
 	KindHandlerError   ErrorKind = "handler_error"
 	KindNonRetryable   ErrorKind = "non_retryable"
 	KindPanic          ErrorKind = "panic"
 	KindMissingHandler ErrorKind = "missing_handler"
 	KindTimeout        ErrorKind = "timeout"
+	KindLost           ErrorKind = "lost"
 )
 
 // MaxErrorBytes caps stored error text (last_error and attempt error).
@@ -43,7 +44,7 @@ var ErrOwnershipLost = errors.New("job ownership lost: claim token is stale")
 
 func (k ErrorKind) valid() bool {
 	switch k {
-	case KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout:
+	case KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout, KindLost:
 		return true
 	}
 	return false
@@ -58,7 +59,7 @@ const (
 )
 
 func (k ErrorKind) retryable() bool {
-	return k == KindHandlerError || k == KindPanic || k == KindTimeout
+	return k == KindHandlerError || k == KindPanic || k == KindTimeout || k == KindLost
 }
 
 // decideAfterFailure says whether a failed attempt gets another try. cycleAttempts
@@ -68,6 +69,12 @@ func decideAfterFailure(cycleAttempts, maxAttempts int, kind ErrorKind) decision
 		return decisionRetry
 	}
 	return decisionFail
+}
+
+// ShouldRetry is the retry decision shared with lease recovery: true when a
+// failed attempt of this kind gets another try.
+func ShouldRetry(cycleAttempts, maxAttempts int, kind ErrorKind) bool {
+	return decideAfterFailure(cycleAttempts, maxAttempts, kind) == decisionRetry
 }
 
 // Finalizer writes the outcome of a claimed attempt.
