@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/marcisebestyen/relay/relay-backend/internal/jobs/claim"
 	"github.com/marcisebestyen/relay/relay-backend/internal/jobs/finalize"
 	"github.com/marcisebestyen/relay/relay-backend/internal/persistence/db"
+	"github.com/marcisebestyen/relay/relay-backend/internal/scheduler/recovery"
 	"github.com/marcisebestyen/relay/relay-backend/internal/workers"
 	"github.com/marcisebestyen/relay/relay-backend/internal/workers/runtime"
 	"github.com/marcisebestyen/relay/relay-backend/pkg/relay"
@@ -73,7 +75,40 @@ func runWorker(ctx context.Context, cfg config.Config, reg *relay.Registry, logg
 	if err != nil {
 		return err
 	}
-	return rt.Run(ctx)
+	loop, err := newRecoveryLoop(cfg, logger, pool)
+	if err != nil {
+		return err
+	}
+	return runTogether(ctx, rt.Run, loop.Run)
+}
+
+// newRecoveryLoop builds the loop that recovers jobs whose lease expired. It
+// uses the same retry delays as the finalizer.
+func newRecoveryLoop(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool) (recovery.Loop, error) {
+	recoverer, err := recovery.New(pool, cfg.Retry.BaseDelay, cfg.Retry.MaxDelay, recovery.WithLogger(logger))
+	if err != nil {
+		return recovery.Loop{}, err
+	}
+	return recovery.Loop{Interval: cfg.Recovery.Interval, Logger: logger, Recover: recoverer.Recover}, nil
+}
+
+// runTogether runs every fn until one returns, then cancels the rest and waits
+// for them. It returns all their errors.
+func runTogether(ctx context.Context, fns ...func(context.Context) error) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errc := make(chan error, len(fns))
+	for _, fn := range fns {
+		go func() { errc <- fn(runCtx) }()
+	}
+	var errs []error
+	for range fns {
+		if e := <-errc; e != nil {
+			errs = append(errs, e)
+		}
+		cancel()
+	}
+	return errors.Join(errs...)
 }
 
 // newRuntime wires the worker runtime to the claimer, finalizer and lifecycle on pool.

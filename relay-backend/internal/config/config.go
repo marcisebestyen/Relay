@@ -17,6 +17,7 @@ type Config struct {
 	Auth      Auth
 	Worker    Worker
 	Lease     Lease
+	Recovery  Recovery
 	Retry     Retry
 	Timeouts  Timeouts
 	Shutdown  Shutdown
@@ -53,6 +54,12 @@ type Worker struct {
 type Lease struct {
 	HeartbeatInterval time.Duration
 	Duration          time.Duration
+}
+
+// Recovery holds settings for finding jobs whose lease expired.
+type Recovery struct {
+	// Interval is how often each instance scans for expired leases.
+	Interval time.Duration
 }
 
 // Retry holds retry defaults.
@@ -109,6 +116,7 @@ var specs = []spec{
 	duration("RELAY_WORKER_POLL_INTERVAL", "1s", func(c *Config) *time.Duration { return &c.Worker.PollInterval }),
 	duration("RELAY_HEARTBEAT_INTERVAL", "10s", func(c *Config) *time.Duration { return &c.Lease.HeartbeatInterval }),
 	duration("RELAY_LEASE_DURATION", "30s", func(c *Config) *time.Duration { return &c.Lease.Duration }),
+	duration("RELAY_RECOVERY_INTERVAL", "15s", func(c *Config) *time.Duration { return &c.Recovery.Interval }),
 	number("RELAY_DEFAULT_MAX_ATTEMPTS", "3", func(c *Config) *int { return &c.Retry.DefaultMaxAttempts }),
 	duration("RELAY_RETRY_BASE_DELAY", "1s", func(c *Config) *time.Duration { return &c.Retry.BaseDelay }),
 	duration("RELAY_RETRY_MAX_DELAY", "5m", func(c *Config) *time.Duration { return &c.Retry.MaxDelay }),

@@ -66,6 +66,21 @@ relay start                                            # API and worker in one p
 - A handler panic is recorded as a `panic` failure. The worker keeps running.
 - SIGINT/SIGTERM stops claiming. Running jobs get `RELAY_SHUTDOWN_TIMEOUT` to finish. Then their contexts are cancelled, and any that still run are left to lease expiry.
 
+### Lease recovery
+
+`worker` and `start` also run lease recovery every `RELAY_RECOVERY_INTERVAL` (default `15s`). It finds running
+jobs whose lease expired, marks the attempt `lost` and clears ownership. The lost attempt counts against the
+retry budget (`max_attempts`). With budget left the job goes back to `pending` with a retry backoff. Without it
+the job is `failed` with `last_error = "lease expired"`. A job with a cancel request becomes `cancelled`. Any
+number of instances can run it at once, and a lease that was renewed in time is never recovered.
+
+Demo: a worker killed mid-job is recovered and finished by another worker.
+
+1. Start a worker with a short lease, for example `RELAY_LEASE_DURATION=10s RELAY_HEARTBEAT_INTERVAL=3s RELAY_RECOVERY_INTERVAL=2s`, and submit a slow job.
+2. When the job is `running`, stop the worker with `kill -9 <pid>`.
+3. Start a second worker with the same settings. After the lease expires (about 10s) the job shows an `attempt.lost` event and goes back to `pending`.
+4. The second worker claims it again and the job completes as attempt 2. See the history with `GET /api/v1/jobs/{id}/events`.
+
 ## Security
 
 Relay is built for a trusted network. Do not expose it to the internet without the steps below.

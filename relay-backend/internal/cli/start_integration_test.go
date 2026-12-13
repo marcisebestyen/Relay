@@ -75,6 +75,30 @@ func TestStartServesAPIAndProcessesJobsInOneProcess(t *testing.T) {
 	}
 }
 
+func TestStartRecoversAbandonedJobAndRunsItAgain(t *testing.T) {
+	url, pool := setupDatabase(t)
+	cfg := loadConfig(t, url, config.RoleCombined)
+	cfg.Worker.PollInterval = 5 * time.Millisecond
+	cfg.Recovery.Interval = 10 * time.Millisecond
+	cfg.Retry.BaseDelay, cfg.Retry.MaxDelay = 10*time.Millisecond, 10*time.Millisecond
+	id := abandonJob(t, pool)
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- cli.RunStart(ctx, cfg, echoRegistry(t), newTestLogger(), "test", l) }()
+
+	waitForJobStatus(t, pool, id, domain.JobCompleted)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runStart: %v", err)
+	}
+}
+
 // setupDatabase creates a migrated database and returns its URL and a pool on it.
 func setupDatabase(t *testing.T) (string, *pgxpool.Pool) {
 	t.Helper()

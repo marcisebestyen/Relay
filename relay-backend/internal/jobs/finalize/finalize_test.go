@@ -38,7 +38,7 @@ func TestTruncateText_MultiByteAtCut_KeepsValidUTF8(t *testing.T) {
 }
 
 func TestParseErrorKind_KnownKinds_Accepted(t *testing.T) {
-	for _, k := range []ErrorKind{KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout} {
+	for _, k := range []ErrorKind{KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout, KindLost} {
 		if !k.valid() {
 			t.Errorf("kind %q rejected, want accepted", k)
 		}
@@ -110,6 +110,8 @@ func TestDecideAfterFailure_KindAndBudget(t *testing.T) {
 		{"single attempt allowed", KindHandlerError, 1, 1, decisionFail},
 		{"non retryable with budget left", KindNonRetryable, 1, 3, decisionFail},
 		{"missing handler with budget left", KindMissingHandler, 1, 3, decisionFail},
+		{"lost with budget left", KindLost, 1, 3, decisionRetry},
+		{"lost on last attempt", KindLost, 3, 3, decisionFail},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +119,18 @@ func TestDecideAfterFailure_KindAndBudget(t *testing.T) {
 				t.Fatalf("decideAfterFailure(%d, %d, %s) = %v, want %v", tc.cycle, tc.max, tc.kind, got, tc.expected)
 			}
 		})
+	}
+}
+
+func TestShouldRetry_MatchesDecision(t *testing.T) {
+	if !ShouldRetry(1, 3, KindLost) {
+		t.Error("ShouldRetry(1, 3, lost) = false, want true")
+	}
+	if ShouldRetry(3, 3, KindLost) {
+		t.Error("ShouldRetry(3, 3, lost) = true, want false")
+	}
+	if ShouldRetry(1, 3, KindNonRetryable) {
+		t.Error("ShouldRetry(1, 3, non_retryable) = true, want false")
 	}
 }
 

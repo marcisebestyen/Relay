@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -43,7 +42,7 @@ func newStartCmd(cfg *config.Config, logger **slog.Logger, reg *relay.Registry, 
 	return cmd
 }
 
-// runStart serves the API on l and runs a worker, sharing one pool. When either
+// runStart serves the API on l and runs a worker and lease recovery, sharing one pool. When either
 // stops, the other is stopped too.
 func runStart(ctx context.Context, cfg config.Config, reg *relay.Registry, logger *slog.Logger, version string, l net.Listener) (err error) {
 	identity, err := workers.NewIdentity(version)
@@ -64,19 +63,18 @@ func runStart(ctx context.Context, cfg config.Config, reg *relay.Registry, logge
 		return err
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	api.LogAuthStatus(logger, cfg.Auth.Token, cfg.HTTP.Addr)
-	errc := make(chan error, 2)
-	go func() { errc <- api.Serve(runCtx, l, apiHandler(pool, cfg, logger), cfg.Shutdown.Timeout, logger) }()
-	go func() { errc <- rt.Run(runCtx) }()
-
-	var errs []error
-	for range 2 {
-		if e := <-errc; e != nil {
-			errs = append(errs, e)
-		}
-		cancel()
+	loop, err := newRecoveryLoop(cfg, logger, pool)
+	if err != nil {
+		_ = l.Close()
+		return err
 	}
-	return errors.Join(errs...)
+
+	api.LogAuthStatus(logger, cfg.Auth.Token, cfg.HTTP.Addr)
+	return runTogether(ctx,
+		func(c context.Context) error {
+			return api.Serve(c, l, apiHandler(pool, cfg, logger), cfg.Shutdown.Timeout, logger)
+		},
+		rt.Run,
+		loop.Run,
+	)
 }
