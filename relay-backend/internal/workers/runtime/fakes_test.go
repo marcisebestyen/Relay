@@ -151,12 +151,85 @@ func (l *fakeLifecycle) registration() workers.Registration {
 	return l.reg
 }
 
+// fakeRenewer records Renew calls. By default every job stays owned.
+type fakeRenewer struct {
+	mu       sync.Mutex
+	calls    [][]claim.Lease
+	lost     map[uuid.UUID]bool
+	cancelAt map[uuid.UUID]time.Time
+	failures int // calls left that return an error; negative means always
+}
+
+func (f *fakeRenewer) Renew(_ context.Context, _ uuid.UUID, leases []claim.Lease) (map[uuid.UUID]*time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, append([]claim.Lease(nil), leases...))
+	if f.failures != 0 {
+		if f.failures > 0 {
+			f.failures--
+		}
+		return nil, errors.New("database unavailable")
+	}
+	owned := make(map[uuid.UUID]*time.Time)
+	for _, l := range leases {
+		if f.lost[l.JobID] {
+			continue
+		}
+		var at *time.Time
+		if t, ok := f.cancelAt[l.JobID]; ok {
+			at = &t
+		}
+		owned[l.JobID] = at
+	}
+	return owned, nil
+}
+
+func (f *fakeRenewer) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeRenewer) lastCall() []claim.Lease {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) == 0 {
+		return nil
+	}
+	return f.calls[len(f.calls)-1]
+}
+
+func (f *fakeRenewer) setFailures(n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failures = n
+}
+
+func (f *fakeRenewer) loseOwnership(id uuid.UUID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lost == nil {
+		f.lost = make(map[uuid.UUID]bool)
+	}
+	f.lost[id] = true
+}
+
+func (f *fakeRenewer) requestCancel(id uuid.UUID, at time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cancelAt == nil {
+		f.cancelAt = make(map[uuid.UUID]time.Time)
+	}
+	f.cancelAt[id] = at
+}
+
 // harness is a runtime config wired to fakes.
 type harness struct {
 	cfg       rt.Config
 	claimer   *fakeClaimer
 	finalizer *fakeFinalizer
 	lifecycle *fakeLifecycle
+	renewer   *fakeRenewer
 	rec       *recorder
 	workerID  uuid.UUID
 	registry  *relay.Registry
@@ -169,6 +242,7 @@ func newHarness(t *testing.T, jobs ...claim.ClaimedJob) *harness {
 		claimer:   &fakeClaimer{jobs: jobs},
 		finalizer: &fakeFinalizer{rec: rec},
 		lifecycle: &fakeLifecycle{rec: rec},
+		renewer:   &fakeRenewer{},
 		rec:       rec,
 		workerID:  uuid.New(),
 		registry:  relay.NewRegistry(),
@@ -185,12 +259,14 @@ func newHarness(t *testing.T, jobs ...claim.ClaimedJob) *harness {
 		Concurrency:       1,
 		PollInterval:      time.Millisecond,
 		HeartbeatInterval: time.Hour,
+		LeaseDuration:     2 * time.Hour,
 		ShutdownTimeout:   5 * time.Second,
 		CancelGracePeriod: time.Minute,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Claimer:           h.claimer,
 		Finalizer:         h.finalizer,
 		Lifecycle:         h.lifecycle,
+		Renewer:           h.renewer,
 	}
 	return h
 }

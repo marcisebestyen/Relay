@@ -19,7 +19,12 @@ var errPanic = errors.New("handler panicked")
 // It never returns an error; problems are logged.
 func (r *Runtime) execute(ctx context.Context, cj claim.ClaimedJob) {
 	start := time.Now()
-	jobCtx := relay.WithJobInfo(ctx, relay.JobInfo{
+	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
+	defer cancelAttempt(nil)
+	r.leases.add(cj.Job.ID, leaseAttempt{token: cj.ClaimToken, cancel: cancelAttempt}, r.cfg.Now())
+	defer r.leases.remove(cj.Job.ID)
+
+	jobCtx := relay.WithJobInfo(attemptCtx, relay.JobInfo{
 		JobID:         cj.Job.ID,
 		AttemptNumber: cj.AttemptNumber,
 		Queue:         cj.Job.Queue,

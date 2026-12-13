@@ -66,10 +66,6 @@ func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h 
 		t.Fatalf("register: %v", err)
 	}
 	id := workers.Identity{ID: uuid.New(), Hostname: "test", PID: os.Getpid(), Version: "test"}
-	claimer, err := claim.NewClaimer(pool, 30*time.Second)
-	if err != nil {
-		t.Fatalf("claimer: %v", err)
-	}
 	fin, err := finalize.New(pool, 64<<10, time.Second, time.Minute)
 	if err != nil {
 		t.Fatalf("finalizer: %v", err)
@@ -81,20 +77,37 @@ func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h 
 		Concurrency:       concurrency,
 		PollInterval:      5 * time.Millisecond,
 		HeartbeatInterval: time.Hour,
+		LeaseDuration:     2 * time.Hour,
 		ShutdownTimeout:   5 * time.Second,
 		CancelGracePeriod: time.Minute,
-		Claimer:           claimer,
 		Finalizer:         fin,
 		Lifecycle:         rt.NewLifecycle(pool, id),
 	}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	claimer, err := claim.NewClaimer(pool, cfg.LeaseDuration)
+	if err != nil {
+		t.Fatalf("claimer: %v", err)
+	}
+	cfg.Claimer = claimer
+	if cfg.Renewer == nil {
+		cfg.Renewer = newRealRenewer(t, pool, cfg.LeaseDuration)
+	}
 	r, err := rt.New(cfg)
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
 	}
 	return r, id.ID
+}
+
+func newRealRenewer(t *testing.T, pool *pgxpool.Pool, lease time.Duration) *claim.Renewer {
+	t.Helper()
+	renewer, err := claim.NewRenewer(pool, lease)
+	if err != nil {
+		t.Fatalf("renewer: %v", err)
+	}
+	return renewer
 }
 
 func TestFiftyJobsCompleteWithConcurrencyFour(t *testing.T) {
