@@ -38,7 +38,7 @@ func TestTruncateText_MultiByteAtCut_KeepsValidUTF8(t *testing.T) {
 }
 
 func TestParseErrorKind_KnownKinds_Accepted(t *testing.T) {
-	for _, k := range []ErrorKind{KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler} {
+	for _, k := range []ErrorKind{KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout} {
 		if !k.valid() {
 			t.Errorf("kind %q rejected, want accepted", k)
 		}
@@ -105,6 +105,8 @@ func TestDecideAfterFailure_KindAndBudget(t *testing.T) {
 		{"handler error over budget", KindHandlerError, 4, 3, decisionFail},
 		{"panic with budget left", KindPanic, 2, 3, decisionRetry},
 		{"panic on last attempt", KindPanic, 3, 3, decisionFail},
+		{"timeout with budget left", KindTimeout, 1, 3, decisionRetry},
+		{"timeout on last attempt", KindTimeout, 3, 3, decisionFail},
 		{"single attempt allowed", KindHandlerError, 1, 1, decisionFail},
 		{"non retryable with budget left", KindNonRetryable, 1, 3, decisionFail},
 		{"missing handler with budget left", KindMissingHandler, 1, 3, decisionFail},

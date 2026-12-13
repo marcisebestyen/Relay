@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func waitForCount(t *testing.T, pool *pgxpool.Pool, status domain.JobStatus, wan
 }
 
 // newIntegrationRuntime builds a runtime on real claim, finalize and lifecycle code.
-func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h relay.Handler) (*rt.Runtime, uuid.UUID) {
+func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h relay.Handler, opts ...func(*rt.Config)) (*rt.Runtime, uuid.UUID) {
 	t.Helper()
 	reg := relay.NewRegistry()
 	if err := reg.Register(sleepHandler, h); err != nil {
@@ -73,7 +74,7 @@ func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h 
 	if err != nil {
 		t.Fatalf("finalizer: %v", err)
 	}
-	r, err := rt.New(rt.Config{
+	cfg := rt.Config{
 		WorkerID:          id.ID,
 		Queues:            []string{"default"},
 		Registry:          reg,
@@ -81,10 +82,15 @@ func newIntegrationRuntime(t *testing.T, pool *pgxpool.Pool, concurrency int, h 
 		PollInterval:      5 * time.Millisecond,
 		HeartbeatInterval: time.Hour,
 		ShutdownTimeout:   5 * time.Second,
+		CancelGracePeriod: time.Minute,
 		Claimer:           claimer,
 		Finalizer:         fin,
 		Lifecycle:         rt.NewLifecycle(pool, id),
-	})
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	r, err := rt.New(cfg)
 	if err != nil {
 		t.Fatalf("runtime: %v", err)
 	}
@@ -171,5 +177,53 @@ func assertWorkerStopped(t *testing.T, pool *pgxpool.Pool, id uuid.UUID) {
 	}
 	if !stopped {
 		t.Error("worker row has no stopped_at after clean shutdown")
+	}
+}
+
+func TestTimedOutAttemptIsRecordedAndRetried(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	createJobs(t, pool, 1)
+
+	var calls atomic.Int32
+	r, _ := newIntegrationRuntime(t, pool, 1, relay.HandlerFunc(func(ctx context.Context, p json.RawMessage) (json.RawMessage, error) {
+		if calls.Add(1) == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return p, nil
+	}), func(c *rt.Config) { c.DefaultTimeout = 50 * time.Millisecond })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	waitForCount(t, pool, domain.JobCompleted, 1)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	rows, err := pool.Query(context.Background(), "SELECT status, error_kind FROM job_attempts ORDER BY attempt_number")
+	if err != nil {
+		t.Fatalf("read attempts: %v", err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var status string
+		var kind *string
+		if err := rows.Scan(&status, &kind); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if kind != nil {
+			status += "/" + *kind
+		}
+		got = append(got, status)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if len(got) != 2 || got[0] != "timed_out/timeout" || got[1] != "completed" {
+		t.Fatalf("attempts = %v, want [timed_out/timeout completed]", got)
 	}
 }

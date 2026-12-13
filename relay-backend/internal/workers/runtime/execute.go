@@ -39,7 +39,7 @@ func (r *Runtime) settle(finCtx, jobCtx context.Context, cj claim.ClaimedJob) (s
 		err := fmt.Errorf("no handler registered for %q", cj.Job.Handler)
 		return string(finalize.KindMissingHandler), r.cfg.Finalizer.Fail(finCtx, cj, err, finalize.KindMissingHandler)
 	}
-	result, err := invoke(jobCtx, h, cj.Job.Payload)
+	result, err := r.runHandler(jobCtx, h, cj)
 	if err != nil {
 		kind := classify(err)
 		return string(kind), r.cfg.Finalizer.Fail(finCtx, cj, err, kind)
@@ -59,6 +59,8 @@ func invoke(ctx context.Context, h relay.Handler, payload json.RawMessage) (resu
 
 func classify(err error) finalize.ErrorKind {
 	switch {
+	case errors.Is(err, errTimeout):
+		return finalize.KindTimeout
 	case errors.Is(err, errPanic):
 		return finalize.KindPanic
 	case relay.IsNonRetryable(err):
