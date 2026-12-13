@@ -45,7 +45,7 @@ type Lifecycle interface {
 	MarkStopped(ctx context.Context, at time.Time) error
 }
 
-// Config holds everything a Runtime needs. Every field is required except Logger and Now.
+// Config holds everything a Runtime needs. Every field is required except Logger, Now and OnCancelRequested.
 type Config struct {
 	WorkerID          uuid.UUID
 	Queues            []string
@@ -53,7 +53,9 @@ type Config struct {
 	Concurrency       int
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
-	ShutdownTimeout   time.Duration
+	// LeaseDuration is the lease each renewal grants. It must exceed HeartbeatInterval.
+	LeaseDuration   time.Duration
+	ShutdownTimeout time.Duration
 	// DefaultTimeout limits jobs that set no timeout_seconds. Zero means no limit.
 	DefaultTimeout time.Duration
 	// CancelGracePeriod is how long a handler may keep running after its
@@ -66,6 +68,12 @@ type Config struct {
 	Claimer   Claimer
 	Finalizer Finalizer
 	Lifecycle Lifecycle
+	// Renewer extends the leases of running jobs on every heartbeat tick.
+	Renewer LeaseRenewer
+	// OnCancelRequested, if set, is called on a renewal tick for each running
+	// job that has a cancel request. It repeats every tick until the job
+	// ends, so it must be cheap and safe to call again. It must not block.
+	OnCancelRequested func(jobID uuid.UUID, at time.Time)
 }
 
 // Runtime is one worker process. Build it with New and start it with Run.
@@ -73,6 +81,7 @@ type Runtime struct {
 	cfg      Config
 	handlers []string
 	stuck    atomic.Int64
+	leases   leaseSet
 }
 
 // New checks cfg and returns a Runtime. It fails when the worker would have
@@ -91,14 +100,16 @@ func New(cfg Config) (*Runtime, error) {
 		return nil, errors.New("runtime poll interval must be > 0")
 	case cfg.HeartbeatInterval <= 0:
 		return nil, errors.New("runtime heartbeat interval must be > 0")
+	case cfg.LeaseDuration <= cfg.HeartbeatInterval:
+		return nil, errors.New("runtime lease duration must be > heartbeat interval")
 	case cfg.ShutdownTimeout <= 0:
 		return nil, errors.New("runtime shutdown timeout must be > 0")
 	case cfg.DefaultTimeout < 0:
 		return nil, errors.New("runtime default timeout must be >= 0")
 	case cfg.CancelGracePeriod <= 0:
 		return nil, errors.New("runtime cancel grace period must be > 0")
-	case cfg.Claimer == nil, cfg.Finalizer == nil, cfg.Lifecycle == nil:
-		return nil, errors.New("runtime needs a claimer, finalizer and lifecycle")
+	case cfg.Claimer == nil, cfg.Finalizer == nil, cfg.Lifecycle == nil, cfg.Renewer == nil:
+		return nil, errors.New("runtime needs a claimer, finalizer, lifecycle and renewer")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -168,6 +179,7 @@ func (r *Runtime) heartbeat(ctx context.Context) error {
 		Now:      r.cfg.Now,
 		Logger:   r.cfg.Logger,
 		Beat:     r.cfg.Lifecycle.Heartbeat,
+		OnTick:   []func(context.Context){r.renewLeases},
 	}
 	return loop.Run(ctx)
 }

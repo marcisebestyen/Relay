@@ -29,6 +29,11 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 		"nil claimer":        func(h *harness) { h.cfg.Claimer = nil },
 		"nil finalizer":      func(h *harness) { h.cfg.Finalizer = nil },
 		"nil lifecycle":      func(h *harness) { h.cfg.Lifecycle = nil },
+		"nil renewer":        func(h *harness) { h.cfg.Renewer = nil },
+		"zero lease":         func(h *harness) { h.cfg.LeaseDuration = 0 },
+		"lease not above heartbeat": func(h *harness) {
+			h.cfg.LeaseDuration = h.cfg.HeartbeatInterval
+		},
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -82,6 +82,10 @@ func newRuntime(cfg config.Config, reg *relay.Registry, logger *slog.Logger, poo
 	if err != nil {
 		return nil, err
 	}
+	renewer, err := claim.NewRenewer(pool, cfg.Lease.Duration)
+	if err != nil {
+		return nil, err
+	}
 	finalizer, err := finalize.New(pool, cfg.Limits.MaxResultBytes, cfg.Retry.BaseDelay, cfg.Retry.MaxDelay)
 	if err != nil {
 		return nil, err
@@ -93,6 +97,7 @@ func newRuntime(cfg config.Config, reg *relay.Registry, logger *slog.Logger, poo
 		Concurrency:       cfg.Worker.Concurrency,
 		PollInterval:      cfg.Worker.PollInterval,
 		HeartbeatInterval: cfg.Lease.HeartbeatInterval,
+		LeaseDuration:     cfg.Lease.Duration,
 		ShutdownTimeout:   cfg.Shutdown.Timeout,
 		DefaultTimeout:    cfg.Timeouts.Default,
 		CancelGracePeriod: cfg.Timeouts.CancelGracePeriod,
@@ -100,5 +105,6 @@ func newRuntime(cfg config.Config, reg *relay.Registry, logger *slog.Logger, poo
 		Claimer:           claimer,
 		Finalizer:         finalizer,
 		Lifecycle:         runtime.NewLifecycle(pool, identity),
+		Renewer:           renewer,
 	})
 }
