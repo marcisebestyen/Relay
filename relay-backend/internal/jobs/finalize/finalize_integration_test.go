@@ -541,3 +541,53 @@ func TestFail_StaleClaimTokenOnRetryPath_ChangesNothing(t *testing.T) {
 		}
 	}
 }
+
+func TestFail_TimeoutWithBudget_MarksAttemptTimedOutAndSchedulesRetry(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 3)
+	cj := claimJob(t, pool)
+	ctx := context.Background()
+
+	if err := newFinalizer(t, pool).Fail(ctx, *cj, errors.New("deadline exceeded"), finalize.KindTimeout); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+
+	job, err := jobsrepo.GetByID(ctx, pool, id)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if job.Status != domain.JobPending {
+		t.Fatalf("job status = %s, want pending", job.Status)
+	}
+	attempt := attemptOf(t, pool, id)
+	if attempt.Status != domain.AttemptTimedOut || attempt.FinishedAt == nil {
+		t.Fatalf("attempt = status %s finished_at %v, want timed_out with timestamp", attempt.Status, attempt.FinishedAt)
+	}
+	if k := errorKind(t, pool, cj.AttemptID); k == nil || *k != string(finalize.KindTimeout) {
+		t.Fatalf("error_kind = %v, want timeout", k)
+	}
+	want := []string{eventsrepo.TypeAttemptStarted, eventsrepo.TypeAttemptTimedOut,
+		eventsrepo.TypeRetryScheduled, eventsrepo.TypeJobStatusChanged}
+	if got := eventTypes(t, pool, id); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+func TestFail_TimeoutBudgetSpent_FailsJob(t *testing.T) {
+	pool := pgtest.NewPool(t)
+	id := insertPendingJobMax(t, pool, 1)
+	cj := claimJob(t, pool)
+	ctx := context.Background()
+
+	if err := newFinalizer(t, pool).Fail(ctx, *cj, errors.New("deadline exceeded"), finalize.KindTimeout); err != nil {
+		t.Fatalf("Fail: %v", err)
+	}
+
+	job, err := jobsrepo.GetByID(ctx, pool, id)
+	if err != nil || job.Status != domain.JobFailed {
+		t.Fatalf("job = (%v, %v), want failed", job.Status, err)
+	}
+	if attempt := attemptOf(t, pool, id); attempt.Status != domain.AttemptTimedOut {
+		t.Fatalf("attempt status = %s, want timed_out", attempt.Status)
+	}
+}

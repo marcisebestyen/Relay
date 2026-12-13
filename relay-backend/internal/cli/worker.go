@@ -94,6 +94,8 @@ func newRuntime(cfg config.Config, reg *relay.Registry, logger *slog.Logger, poo
 		PollInterval:      cfg.Worker.PollInterval,
 		HeartbeatInterval: cfg.Lease.HeartbeatInterval,
 		ShutdownTimeout:   cfg.Shutdown.Timeout,
+		DefaultTimeout:    cfg.Timeouts.Default,
+		CancelGracePeriod: cfg.Timeouts.CancelGracePeriod,
 		Logger:            logger,
 		Claimer:           claimer,
 		Finalizer:         finalizer,

@@ -26,12 +26,13 @@ import (
 // ErrorKind says why an attempt failed. It is stored in job_attempts.error_kind.
 type ErrorKind string
 
-// Error kinds. Later tickets add timeout, cancelled and lost.
+// Error kinds. Later tickets add cancelled and lost.
 const (
 	KindHandlerError   ErrorKind = "handler_error"
 	KindNonRetryable   ErrorKind = "non_retryable"
 	KindPanic          ErrorKind = "panic"
 	KindMissingHandler ErrorKind = "missing_handler"
+	KindTimeout        ErrorKind = "timeout"
 )
 
 // MaxErrorBytes caps stored error text (last_error and attempt error).
@@ -42,7 +43,7 @@ var ErrOwnershipLost = errors.New("job ownership lost: claim token is stale")
 
 func (k ErrorKind) valid() bool {
 	switch k {
-	case KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler:
+	case KindHandlerError, KindNonRetryable, KindPanic, KindMissingHandler, KindTimeout:
 		return true
 	}
 	return false
@@ -57,7 +58,7 @@ const (
 )
 
 func (k ErrorKind) retryable() bool {
-	return k == KindHandlerError || k == KindPanic
+	return k == KindHandlerError || k == KindPanic || k == KindTimeout
 }
 
 // decideAfterFailure says whether a failed attempt gets another try. cycleAttempts
@@ -145,7 +146,7 @@ func (f *Finalizer) Complete(ctx context.Context, cj claim.ClaimedJob, result js
 	return f.finish(ctx, cj, o)
 }
 
-// Fail marks the attempt failed and stores the truncated error text. The job
+// Fail marks the attempt failed (timed_out for KindTimeout) and stores the truncated error text. The job
 // goes back to pending with a delayed scheduled_at when the kind is retryable
 // and attempts remain. Otherwise the job fails.
 func (f *Finalizer) Fail(ctx context.Context, cj claim.ClaimedJob, err error, kind ErrorKind) error {
@@ -165,6 +166,10 @@ func (f *Finalizer) Fail(ctx context.Context, cj claim.ClaimedJob, err error, ki
 		errorKind:     &k,
 		eventType:     eventsrepo.TypeAttemptFailed,
 		eventData:     map[string]any{"attempt_number": cj.AttemptNumber, "error_kind": k},
+	}
+	if kind == KindTimeout {
+		o.attemptStatus = domain.AttemptTimedOut
+		o.eventType = eventsrepo.TypeAttemptTimedOut
 	}
 	if decideAfterFailure(cj.CycleAttemptCount, cj.Job.MaxAttempts, kind) == decisionRetry {
 		o.jobStatus = domain.JobPending

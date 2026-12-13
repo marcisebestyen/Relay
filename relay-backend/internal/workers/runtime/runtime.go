@@ -54,6 +54,11 @@ type Config struct {
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
 	ShutdownTimeout   time.Duration
+	// DefaultTimeout limits jobs that set no timeout_seconds. Zero means no limit.
+	DefaultTimeout time.Duration
+	// CancelGracePeriod is how long a handler may keep running after its
+	// deadline before the runtime logs it and counts its slot as stuck.
+	CancelGracePeriod time.Duration
 	// Logger receives per-attempt logs. Nil means slog.Default.
 	Logger *slog.Logger
 	// Now gives the time for registration and stop. Nil means time.Now.
@@ -67,6 +72,7 @@ type Config struct {
 type Runtime struct {
 	cfg      Config
 	handlers []string
+	stuck    atomic.Int64
 }
 
 // New checks cfg and returns a Runtime. It fails when the worker would have
@@ -87,6 +93,10 @@ func New(cfg Config) (*Runtime, error) {
 		return nil, errors.New("runtime heartbeat interval must be > 0")
 	case cfg.ShutdownTimeout <= 0:
 		return nil, errors.New("runtime shutdown timeout must be > 0")
+	case cfg.DefaultTimeout < 0:
+		return nil, errors.New("runtime default timeout must be >= 0")
+	case cfg.CancelGracePeriod <= 0:
+		return nil, errors.New("runtime cancel grace period must be > 0")
 	case cfg.Claimer == nil, cfg.Finalizer == nil, cfg.Lifecycle == nil:
 		return nil, errors.New("runtime needs a claimer, finalizer and lifecycle")
 	}

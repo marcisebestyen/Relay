@@ -186,6 +186,7 @@ func newHarness(t *testing.T, jobs ...claim.ClaimedJob) *harness {
 		PollInterval:      time.Millisecond,
 		HeartbeatInterval: time.Hour,
 		ShutdownTimeout:   5 * time.Second,
+		CancelGracePeriod: time.Minute,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Claimer:           h.claimer,
 		Finalizer:         h.finalizer,
